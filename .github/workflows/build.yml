@@ -1,4 +1,4 @@
-name: HOLD Volume
+name: HOLD Tile
 on:
   push:
   workflow_dispatch:
@@ -16,179 +16,52 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # The app itself is in the build.yml of tag v3; this file adds the quick settings tile.
-      - name: Take sources of v3
+      # Sources: tag v3 holds the app, tag v4 adds the tile.
+      # This file turns the result into a separate app that installs next to the others.
+      - name: Take sources of v3 and v4
         run: |
           git show v3:.github/workflows/build.yml > v3.yml
+          git show v4:.github/workflows/build.yml > v4.yml
           python3 - <<'PY'
           import textwrap
-          text = open('v3.yml', encoding='utf-8').read()
-          part = text.split('- name: Create sources\n        run: |\n')[1]
-          part = part.split('      - name: Build APK')[0]
-          open('v3.sh', 'w', encoding='utf-8').write(textwrap.dedent(part))
+          for name, step in (('v3', 'Create sources'), ('v4', 'Add quick settings tile')):
+              text = open(name + '.yml', encoding='utf-8').read()
+              part = text.split('      - name: ' + step + '\n        run: |\n')[1]
+              part = part.split('      - name: Build APK')[0]
+              open(name + '.sh', 'w', encoding='utf-8').write(textwrap.dedent(part))
           PY
           bash -e v3.sh
+          bash -e v4.sh
 
-      - name: Add quick settings tile
+      - name: Make it a separate app
         run: |
-          cat > res/drawable/tile.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp" android:height="24dp"
-              android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
-                  android:pathData="M6,10h1v-2a5,5 0 0,1 10,0v2h1a2,2 0 0,1 2,2v8a2,2 0 0,1 -2,2h-12a2,2 0 0,1 -2,-2v-8a2,2 0 0,1 2,-2zM9,10h6v-2a3,3 0 0,0 -6,0z" />
-          </vector>
-          EOF
-          cat > src/ua/hold/volume/HoldTile.java <<'EOF'
-          package ua.hold.volume;
-
-          import android.app.StatusBarManager;
-          import android.content.ComponentName;
-          import android.content.Context;
-          import android.content.Intent;
-          import android.graphics.drawable.Icon;
-          import android.os.Build;
-          import android.provider.Settings;
-          import android.service.quicksettings.Tile;
-          import android.service.quicksettings.TileService;
-          import java.util.function.Consumer;
-
-          public class HoldTile extends TileService {
-              // Tells the system to redraw the tile after the lock state has changed.
-              static void update(Context c) {
-                  requestListeningState(c, new ComponentName(c, HoldTile.class));
-              }
-
-              // Android 13 and newer can offer to add the tile, so nobody has to look for it.
-              static void offer(Context c) {
-                  if (Build.VERSION.SDK_INT < 33) return;
-                  StatusBarManager bar =
-                          (StatusBarManager) c.getSystemService(Context.STATUS_BAR_SERVICE);
-                  bar.requestAddTileService(new ComponentName(c, HoldTile.class), "HOLD",
-                          Icon.createWithResource(c, R.drawable.tile), c.getMainExecutor(),
-                          new Consumer<Integer>() {
-                              @Override
-                              public void accept(Integer result) {
-                              }
-                          });
-              }
-
-              @Override
-              public void onStartListening() {
-                  super.onStartListening();
-                  draw(HoldService.isLocked());
-              }
-
-              @Override
-              public void onClick() {
-                  super.onClick();
-                  if (HoldService.instance != null) {
-                      HoldService.instance.toggleLock();
-                      draw(HoldService.isLocked());
-                      return;
-                  }
-                  if (Settings.canDrawOverlays(this)) {
-                      try {
-                          startForegroundService(new Intent(this, HoldService.class)
-                                  .putExtra("lock", true));
-                          draw(true);
-                          return;
-                      } catch (IllegalStateException e) {
-                          // The system refused a background start: open the app instead.
-                      }
-                  }
-                  openApp();
-              }
-
-              @SuppressWarnings("deprecation")
-              private void openApp() {
-                  Intent app = new Intent(this, MainActivity.class)
-                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                  if (Build.VERSION.SDK_INT >= 34) {
-                      startActivityAndCollapse(android.app.PendingIntent.getActivity(this, 2, app,
-                              android.app.PendingIntent.FLAG_IMMUTABLE));
-                  } else {
-                      startActivityAndCollapse(app);
-                  }
-              }
-
-              private void draw(boolean locked) {
-                  Tile tile = getQsTile();
-                  if (tile == null) return;
-                  tile.setLabel("HOLD");
-                  tile.setState(locked ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
-                  tile.updateTile();
-              }
-          }
-          EOF
           python3 - <<'PY'
+          import glob
           def edit(path, pairs):
               text = open(path, encoding='utf-8').read()
               for old, new in pairs:
-                  assert text.count(old) == 1, (path, old, text.count(old))
+                  assert old in text, (path, old)
                   text = text.replace(old, new)
               open(path, 'w', encoding='utf-8').write(text)
 
+          for path in glob.glob('src/ua/hold/volume/*.java'):
+              edit(path, [('package ua.hold.volume;', 'package ua.hold.tile;')])
           edit('AndroidManifest.xml', [
-              ('android:versionCode="1" android:versionName="1.0"',
-               'android:versionCode="2" android:versionName="1.1"'),
-              ('</application>',
-               '''    <service android:name=".HoldTile" android:exported="true"
-                  android:label="HOLD" android:icon="@drawable/tile"
-                  android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
-                  <intent-filter>
-                      <action android:name="android.service.quicksettings.action.QS_TILE" />
-                  </intent-filter>
-              </service>
-              </application>'''),
+              ('package="ua.hold.volume"', 'package="ua.hold.tile"'),
+              ('android:versionCode="2" android:versionName="1.1"',
+               'android:versionCode="1" android:versionName="1.0"'),
+              ('HOLD Volume', 'HOLD Tile'),
           ])
+          edit('res/drawable/icon.xml', [('#FF2F9BFF', '#FF35C46A')])
           edit('src/ua/hold/volume/MainActivity.java', [
-              ('            refresh(true);\n', '            refresh(true);\n            HoldTile.offer(this);\n'),
-              ('"Заблокувати: швидко натисни гучність  +  −  +  −\\n\\n"',
-               '"Заблокувати: відкрий шторку, натисни плитку HOLD і закрий шторку. "\n'
-               '                + "Або швидко натисни гучність  +  −  +  −\\n\\n"'),
+              ('HOLD Volume', 'HOLD Tile'),
+              ('Або швидко натисни гучність  +  −  +  −', ''),
           ])
           edit('src/ua/hold/volume/HoldService.java', [
-              ('    static boolean running;\n',
-               '''    static boolean running;
-              static HoldService instance;
-
-              static boolean isLocked() {
-                  return instance != null && instance.pad != null;
-              }
-
-              void toggleLock() {
-                  if (pad != null) {
-                      unlock();
-                      buzz(false);
-                  } else if (canLock()) {
-                      base = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                      lock();
-                  }
-              }
-
-          '''),
-              ('        running = true;\n',
-               '''        running = true;
-                  instance = this;
-                  if (intent != null && intent.getBooleanExtra("lock", false) && pad == null) {
-                      toggleLock();
-                  }
-          '''),
-              ('        running = false;\n',
-               '        running = false;\n        instance = null;\n'),
-              ('        main.postDelayed(restore, 500);\n',
-               '        main.postDelayed(restore, 500);\n        HoldTile.update(this);\n'),
-              ('        pad = null;\n',
-               '        pad = null;\n        HoldTile.update(this);\n'),
-              # Show the hint when the notification shade closes and the lock takes over.
-              ('            if (has) hideBars();\n',
-               '''            if (has) {
-                          hideBars();
-                          wake();
-                      }
-          '''),
+              ('HOLD Volume', 'HOLD Tile'),
+              ('Заблокувати екран: гучність + − + −', 'Заблокувати екран: плитка HOLD у шторці'),
+              # The + - + - gesture belongs to HOLD Volume; both apps may be installed.
+              ('        if (count >= need && canLock()) lock();\n', ''),
           ])
           PY
 
@@ -205,10 +78,11 @@ jobs:
           (cd dex && zip -q ../base.apk classes.dex)
           "$BT/zipalign" -f 4 base.apk aligned.apk
           keytool -genkeypair -keystore key.jks -storepass holdhold -keypass holdhold -alias hold -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=HOLD"
-          "$BT/apksigner" sign --ks key.jks --ks-pass pass:holdhold --out HOLD-Volume.apk aligned.apk
-          "$BT/apksigner" verify HOLD-Volume.apk
+          "$BT/apksigner" sign --ks key.jks --ks-pass pass:holdhold --out HOLD-Tile.apk aligned.apk
+          "$BT/apksigner" verify HOLD-Tile.apk
+          "$BT/aapt2" dump badging HOLD-Tile.apk | head -3
 
       - name: Publish APK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${{ github.run_number }}" HOLD-Volume.apk --repo "$GITHUB_REPOSITORY" --title "HOLD Volume ${{ github.run_number }}" --notes "HOLD-Volume.apk"
+        run: gh release create "v${{ github.run_number }}" HOLD-Tile.apk --repo "$GITHUB_REPOSITORY" --title "HOLD Tile ${{ github.run_number }}" --notes "HOLD-Tile.apk"
