@@ -1,0 +1,526 @@
+name: HOLD
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Create sources
+        run: |
+          mkdir -p src/ua/hold/screen res/drawable
+          cat > AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="ua.hold.screen" android:versionCode="1" android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application android:label="HOLD" android:icon="@drawable/icon"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".HoldService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="On-screen button that blocks accidental touches" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > res/drawable/icon.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp" android:height="48dp"
+              android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#FF20242A"
+                  android:pathData="M24,2a22,22 0 1,0 0.01,0z" />
+              <path android:fillColor="#FFFF7A1A"
+                  android:pathData="M17,16h14a8,8 0 0,1 0,16h-14a8,8 0 0,1 0,-16z" />
+              <path android:fillColor="#FFFFFFFF"
+                  android:pathData="M31,18a6,6 0 1,0 0.01,0z" />
+          </vector>
+          EOF
+          cat > src/ua/hold/screen/MainActivity.java <<'EOF'
+          package ua.hold.screen;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              private TextView info;
+              private Button button;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  int p = (int) (24 * getResources().getDisplayMetrics().density);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER);
+                  box.setPadding(p, p, p, p);
+                  info = new TextView(this);
+                  info.setTextSize(18);
+                  info.setPadding(0, 0, 0, p);
+                  button = new Button(this);
+                  button.setTextSize(18);
+                  button.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          press();
+                      }
+                  });
+                  box.addView(info);
+                  box.addView(button);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFillViewport(true);
+                  scroll.addView(box);
+                  setContentView(scroll);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+                  }
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refresh(HoldService.running);
+              }
+
+              private void press() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                      return;
+                  }
+                  Intent service = new Intent(this, HoldService.class);
+                  if (HoldService.running) {
+                      stopService(service);
+                      refresh(false);
+                  } else {
+                      startForegroundService(service);
+                      refresh(true);
+                  }
+              }
+
+              private void refresh(boolean on) {
+                  if (!Settings.canDrawOverlays(this)) {
+                      info.setText("Спочатку дозволь додатку показувати кнопку поверх інших вікон.");
+                      button.setText("Надати дозвіл");
+                  } else {
+                      info.setText("Торкнись кнопки HOLD — екран заблоковано.\n\n"
+                              + "Щоб розблокувати, торкнись екрана (кнопка з'явиться) "
+                              + "і тримай її 1,5 секунди.\n\n"
+                              + "Незаблоковану кнопку можна перетягнути в інше місце.");
+                      button.setText(on ? "Прибрати кнопку HOLD" : "Показати кнопку HOLD");
+                  }
+              }
+          }
+          EOF
+          cat > src/ua/hold/screen/HoldService.java <<'EOF'
+          package ua.hold.screen;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.res.Configuration;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.PixelFormat;
+          import android.graphics.Point;
+          import android.graphics.Rect;
+          import android.hardware.display.DisplayManager;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.SystemClock;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.HapticFeedbackConstants;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewConfiguration;
+          import android.view.WindowManager;
+          import java.util.Collections;
+
+          public class HoldService extends Service {
+              static boolean running;
+              static final String STOP = "stop";
+              static final long HOLD_MS = 1500;
+              static final long SHOW_MS = 3000;
+
+              private WindowManager wm;
+              private SharedPreferences prefs;
+              private Pad pad;
+              private WindowManager.LayoutParams params;
+              private int size;
+              // Button position as a share of the screen, so it survives rotation.
+              private float fx;
+              private float fy;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+                  prefs = getSharedPreferences("hold", MODE_PRIVATE);
+                  fx = prefs.getFloat("x", 0.97f);
+                  fy = prefs.getFloat("y", 0.5f);
+                  size = (int) (64 * getResources().getDisplayMetrics().density);
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int id) {
+                  if (intent != null && STOP.equals(intent.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  startForeground(1, notification());
+                  if (!Settings.canDrawOverlays(this)) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  running = true;
+                  if (pad == null) show(false);
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  hide();
+                  super.onDestroy();
+              }
+
+              @Override
+              public void onConfigurationChanged(Configuration c) {
+                  super.onConfigurationChanged(c);
+                  if (pad != null && !pad.locked) {
+                      place();
+                      wm.updateViewLayout(pad, params);
+                  }
+              }
+
+              private Notification notification() {
+                  NotificationManager nm =
+                          (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  nm.createNotificationChannel(new NotificationChannel(
+                          "hold", "HOLD", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent stop = PendingIntent.getService(this, 1,
+                          new Intent(this, HoldService.class).setAction(STOP),
+                          PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Builder(this, "hold")
+                          .setSmallIcon(android.R.drawable.ic_lock_lock)
+                          .setContentTitle("Кнопка HOLD увімкнена")
+                          .setContentIntent(open)
+                          .setOngoing(true)
+                          .addAction(new Notification.Action.Builder(
+                                  null, "Вимкнути", stop).build())
+                          .build();
+              }
+
+              private Point screen() {
+                  Point p = new Point();
+                  DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+                  dm.getDisplay(0).getRealSize(p);
+                  return p;
+              }
+
+              private void place() {
+                  Point s = screen();
+                  params.x = (int) (fx * (s.x - size));
+                  params.y = (int) (fy * (s.y - size));
+              }
+
+              private void hide() {
+                  if (pad != null) {
+                      wm.removeView(pad);
+                      pad = null;
+                  }
+              }
+
+              private void show(boolean locked) {
+                  hide();
+                  int flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                          | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+                  // The locked window takes focus on purpose: it swallows the Back action.
+                  if (!locked) flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                  int side = locked ? WindowManager.LayoutParams.MATCH_PARENT : size;
+                  params = new WindowManager.LayoutParams(side, side,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          flags, PixelFormat.TRANSLUCENT);
+                  params.gravity = Gravity.TOP | Gravity.LEFT;
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      params.layoutInDisplayCutoutMode =
+                              WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                  }
+                  if (!locked) place();
+                  pad = new Pad(this, locked);
+                  wm.addView(pad, params);
+              }
+
+              class Pad extends View {
+                  final boolean locked;
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final int slop;
+                  private boolean visible = true;
+                  private boolean dragging;
+                  private float downX;
+                  private float downY;
+                  private int startX;
+                  private int startY;
+                  private int finger = -1;
+                  private long since;
+
+                  private final Runnable fade = new Runnable() {
+                      @Override
+                      public void run() {
+                          visible = false;
+                          invalidate();
+                      }
+                  };
+
+                  private final Runnable tick = new Runnable() {
+                      @Override
+                      public void run() {
+                          if (finger < 0) return;
+                          if (SystemClock.uptimeMillis() - since >= HOLD_MS) {
+                              finger = -1;
+                              performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                              HoldService.this.show(false);
+                          } else {
+                              invalidate();
+                              postOnAnimation(this);
+                          }
+                      }
+                  };
+
+                  Pad(Context c, boolean locked) {
+                      super(c);
+                      this.locked = locked;
+                      slop = ViewConfiguration.get(c).getScaledTouchSlop();
+                      if (locked) {
+                          setFocusable(true);
+                          setFocusableInTouchMode(true);
+                          hideBars();
+                      }
+                      wake();
+                  }
+
+                  private void hideBars() {
+                      setSystemUiVisibility(SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                              | SYSTEM_UI_FLAG_FULLSCREEN
+                              | SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                              | SYSTEM_UI_FLAG_LAYOUT_STABLE
+                              | SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                              | SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+                  }
+
+                  private void wake() {
+                      visible = true;
+                      removeCallbacks(fade);
+                      postDelayed(fade, SHOW_MS);
+                      invalidate();
+                  }
+
+                  @Override
+                  protected void onAttachedToWindow() {
+                      super.onAttachedToWindow();
+                      if (locked) requestFocus();
+                      wake();
+                  }
+
+                  @Override
+                  protected void onDetachedFromWindow() {
+                      finger = -1;
+                      removeCallbacks(fade);
+                      removeCallbacks(tick);
+                      super.onDetachedFromWindow();
+                  }
+
+                  @Override
+                  public void onWindowFocusChanged(boolean has) {
+                      super.onWindowFocusChanged(has);
+                      if (locked && has) hideBars();
+                  }
+
+                  @Override
+                  protected void onLayout(boolean changed, int l, int t, int r, int b) {
+                      super.onLayout(changed, l, t, r, b);
+                      if (locked && Build.VERSION.SDK_INT >= 29) {
+                          setSystemGestureExclusionRects(
+                                  Collections.singletonList(new Rect(0, 0, r - l, b - t)));
+                      }
+                  }
+
+                  @Override
+                  public boolean dispatchKeyEvent(KeyEvent e) {
+                      if (locked && e.getKeyCode() == KeyEvent.KEYCODE_BACK) return true;
+                      return super.dispatchKeyEvent(e);
+                  }
+
+                  private float centerX() {
+                      return locked ? size / 2f + fx * (getWidth() - size) : getWidth() / 2f;
+                  }
+
+                  private float centerY() {
+                      return locked ? size / 2f + fy * (getHeight() - size) : getHeight() / 2f;
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas c) {
+                      if (locked && !visible && finger < 0) return;
+                      float k = visible || finger >= 0 ? 1f : 0.35f;
+                      float x = centerX();
+                      float y = centerY();
+                      float line = size * 0.07f;
+                      float r = size / 2f - line;
+                      paint.setStyle(Paint.Style.FILL);
+                      paint.setColor(locked ? 0xFFFF7A1A : 0xFF20242A);
+                      paint.setAlpha((int) (220 * k));
+                      c.drawCircle(x, y, r, paint);
+                      paint.setColor(0xFFFFFFFF);
+                      paint.setAlpha((int) (255 * k));
+                      paint.setTextAlign(Paint.Align.CENTER);
+                      paint.setFakeBoldText(true);
+                      paint.setTextSize(size * 0.24f);
+                      c.drawText("HOLD", x, y + size * 0.085f, paint);
+                      if (finger >= 0) {
+                          float part = Math.min(1f,
+                                  (SystemClock.uptimeMillis() - since) / (float) HOLD_MS);
+                          paint.setStyle(Paint.Style.STROKE);
+                          paint.setStrokeWidth(line);
+                          c.drawArc(x - r, y - r, x + r, y + r, -90, 360 * part, false, paint);
+                      }
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent e) {
+                      wake();
+                      if (locked) touchLocked(e);
+                      else touchFree(e);
+                      return true;
+                  }
+
+                  private boolean onButton(MotionEvent e, int i) {
+                      return Math.hypot(e.getX(i) - centerX(), e.getY(i) - centerY()) < size * 0.7;
+                  }
+
+                  private void touchLocked(MotionEvent e) {
+                      int i = e.getActionIndex();
+                      switch (e.getActionMasked()) {
+                          case MotionEvent.ACTION_DOWN:
+                          case MotionEvent.ACTION_POINTER_DOWN:
+                              if (finger < 0 && onButton(e, i)) {
+                                  finger = e.getPointerId(i);
+                                  since = SystemClock.uptimeMillis();
+                                  postOnAnimation(tick);
+                              }
+                              break;
+                          case MotionEvent.ACTION_MOVE:
+                              int at = finger < 0 ? -1 : e.findPointerIndex(finger);
+                              if (at >= 0 && !onButton(e, at)) finger = -1;
+                              break;
+                          case MotionEvent.ACTION_POINTER_UP:
+                              if (e.getPointerId(i) == finger) finger = -1;
+                              break;
+                          case MotionEvent.ACTION_UP:
+                          case MotionEvent.ACTION_CANCEL:
+                              finger = -1;
+                              break;
+                          default:
+                              break;
+                      }
+                      if (finger < 0) removeCallbacks(tick);
+                  }
+
+                  private void touchFree(MotionEvent e) {
+                      switch (e.getActionMasked()) {
+                          case MotionEvent.ACTION_DOWN:
+                              dragging = false;
+                              downX = e.getRawX();
+                              downY = e.getRawY();
+                              startX = params.x;
+                              startY = params.y;
+                              break;
+                          case MotionEvent.ACTION_MOVE:
+                              float dx = e.getRawX() - downX;
+                              float dy = e.getRawY() - downY;
+                              if (!dragging && Math.hypot(dx, dy) < slop) break;
+                              dragging = true;
+                              Point s = screen();
+                              fx = Math.max(0f, Math.min(1f, (startX + dx) / (s.x - size)));
+                              fy = Math.max(0f, Math.min(1f, (startY + dy) / (s.y - size)));
+                              place();
+                              wm.updateViewLayout(this, params);
+                              break;
+                          case MotionEvent.ACTION_UP:
+                              if (dragging) {
+                                  prefs.edit().putFloat("x", fx).putFloat("y", fy).apply();
+                              } else {
+                                  performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                                  HoldService.this.show(true);
+                              }
+                              break;
+                          default:
+                              break;
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          mkdir -p classes dex
+          "$BT/aapt2" compile --dir res -o res.zip
+          "$BT/aapt2" link -o base.apk -I "$JAR" --manifest AndroidManifest.xml res.zip
+          javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" -d classes $(find src -name '*.java')
+          "$BT/d8" --lib "$JAR" --min-api 26 --output dex $(find classes -name '*.class')
+          (cd dex && zip -q ../base.apk classes.dex)
+          "$BT/zipalign" -f 4 base.apk aligned.apk
+          keytool -genkeypair -keystore key.jks -storepass holdhold -keypass holdhold -alias hold -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=HOLD"
+          "$BT/apksigner" sign --ks key.jks --ks-pass pass:holdhold --out HOLD.apk aligned.apk
+          "$BT/apksigner" verify HOLD.apk
+
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" HOLD.apk --repo "$GITHUB_REPOSITORY" --title "HOLD ${{ github.run_number }}" --notes "HOLD.apk"
