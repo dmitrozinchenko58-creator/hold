@@ -8,659 +8,199 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Create sources
+      # The app itself is in the build.yml of tag v3; this file adds the quick settings tile.
+      - name: Take sources of v3
         run: |
-          mkdir -p src/ua/hold/volume res/drawable
-          cat > AndroidManifest.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="ua.hold.volume" android:versionCode="1" android:versionName="1.0">
-              <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
-              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-              <uses-permission android:name="android.permission.VIBRATE" />
-              <application android:label="HOLD Volume" android:icon="@drawable/icon"
-                  android:theme="@android:style/Theme.DeviceDefault">
-                  <activity android:name=".MainActivity" android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-                  <service android:name=".HoldService" android:exported="false"
-                      android:foregroundServiceType="specialUse">
-                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                          android:value="Blocks accidental touches, controlled by volume keys" />
-                  </service>
-              </application>
-          </manifest>
-          EOF
-          cat > res/drawable/icon.xml <<'EOF'
+          git show v3:.github/workflows/build.yml > v3.yml
+          python3 - <<'PY'
+          import textwrap
+          text = open('v3.yml', encoding='utf-8').read()
+          part = text.split('- name: Create sources\n        run: |\n')[1]
+          part = part.split('      - name: Build APK')[0]
+          open('v3.sh', 'w', encoding='utf-8').write(textwrap.dedent(part))
+          PY
+          bash -e v3.sh
+
+      - name: Add quick settings tile
+        run: |
+          cat > res/drawable/tile.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="48dp" android:height="48dp"
-              android:viewportWidth="48" android:viewportHeight="48">
-              <path android:fillColor="#FF20242A"
-                  android:pathData="M24,2a22,22 0 1,0 0.01,0z" />
-              <path android:fillColor="#FF2F9BFF"
-                  android:pathData="M22,10h4v5h5v4h-5v5h-4v-5h-5v-4h5z" />
-              <path android:fillColor="#FFFFFFFF"
-                  android:pathData="M17,31h14v4h-14z" />
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+                  android:pathData="M6,10h1v-2a5,5 0 0,1 10,0v2h1a2,2 0 0,1 2,2v8a2,2 0 0,1 -2,2h-12a2,2 0 0,1 -2,-2v-8a2,2 0 0,1 2,-2zM9,10h6v-2a3,3 0 0,0 -6,0z" />
           </vector>
           EOF
-          cat > src/ua/hold/volume/MainActivity.java <<'EOF'
+          cat > src/ua/hold/volume/HoldTile.java <<'EOF'
           package ua.hold.volume;
 
-          import android.app.Activity;
-          import android.content.Intent;
-          import android.net.Uri;
-          import android.os.Build;
-          import android.os.Bundle;
-          import android.provider.Settings;
-          import android.view.Gravity;
-          import android.view.View;
-          import android.widget.Button;
-          import android.widget.LinearLayout;
-          import android.widget.ScrollView;
-          import android.widget.TextView;
-
-          public class MainActivity extends Activity {
-              private TextView info;
-              private Button button;
-
-              @Override
-              protected void onCreate(Bundle state) {
-                  super.onCreate(state);
-                  int p = (int) (24 * getResources().getDisplayMetrics().density);
-                  LinearLayout box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  box.setGravity(Gravity.CENTER);
-                  box.setPadding(p, p, p, p);
-                  info = new TextView(this);
-                  info.setTextSize(18);
-                  info.setPadding(0, 0, 0, p);
-                  button = new Button(this);
-                  button.setTextSize(18);
-                  button.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          press();
-                      }
-                  });
-                  box.addView(info);
-                  box.addView(button);
-                  ScrollView scroll = new ScrollView(this);
-                  scroll.setFillViewport(true);
-                  scroll.addView(box);
-                  setContentView(scroll);
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
-                  }
-              }
-
-              @Override
-              protected void onResume() {
-                  super.onResume();
-                  refresh(HoldService.running);
-              }
-
-              private void press() {
-                  if (!Settings.canDrawOverlays(this)) {
-                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                              Uri.parse("package:" + getPackageName())));
-                      return;
-                  }
-                  Intent service = new Intent(this, HoldService.class);
-                  if (HoldService.running) {
-                      stopService(service);
-                      refresh(false);
-                  } else {
-                      startForegroundService(service);
-                      refresh(true);
-                  }
-              }
-
-              private void refresh(boolean on) {
-                  if (!Settings.canDrawOverlays(this)) {
-                      info.setText("Спочатку дозволь додатку показуватися поверх інших вікон.");
-                      button.setText("Надати дозвіл");
-                      return;
-                  }
-                  info.setText((on ? "HOLD Volume увімкнено.\n\n" : "HOLD Volume вимкнено.\n\n")
-                          + "Заблокувати: швидко натисни гучність  +  −  +  −\n\n"
-                          + "Розблокувати: затисни + і − разом, доки телефон не завібрує, "
-                          + "і відпусти.\n\n"
-                          + "Запасний вихід: торкнись екрана і тримай кнопку HOLD "
-                          + "або вимкни екран бічною кнопкою.");
-                  button.setText(on ? "Вимкнути" : "Увімкнути");
-              }
-          }
-          EOF
-          cat > src/ua/hold/volume/HoldService.java <<'EOF'
-          package ua.hold.volume;
-
-          import android.app.KeyguardManager;
-          import android.app.Notification;
-          import android.app.NotificationChannel;
-          import android.app.NotificationManager;
-          import android.app.PendingIntent;
-          import android.app.Service;
-          import android.content.BroadcastReceiver;
+          import android.app.StatusBarManager;
+          import android.content.ComponentName;
           import android.content.Context;
           import android.content.Intent;
-          import android.content.IntentFilter;
-          import android.graphics.Canvas;
-          import android.graphics.Paint;
-          import android.graphics.PixelFormat;
-          import android.graphics.Rect;
-          import android.media.AudioAttributes;
-          import android.media.AudioManager;
+          import android.graphics.drawable.Icon;
           import android.os.Build;
-          import android.os.Handler;
-          import android.os.IBinder;
-          import android.os.Looper;
-          import android.os.PowerManager;
-          import android.os.SystemClock;
-          import android.os.VibrationEffect;
-          import android.os.Vibrator;
           import android.provider.Settings;
-          import android.view.Gravity;
-          import android.view.KeyEvent;
-          import android.view.MotionEvent;
-          import android.view.View;
-          import android.view.WindowManager;
-          import java.util.Collections;
+          import android.service.quicksettings.Tile;
+          import android.service.quicksettings.TileService;
+          import java.util.function.Consumer;
 
-          public class HoldService extends Service {
-              static boolean running;
-              static final String STOP = "stop";
-              static final String VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
-              static final String STREAM = "android.media.EXTRA_VOLUME_STREAM_TYPE";
-              // Longest pause between two presses of the + - + - gesture.
-              static final long GAP_MS = 1000;
-              static final long COMBO_MS = 600;
-              static final long HOLD_MS = 1500;
-              static final long SHOW_MS = 3000;
-
-              private final Handler main = new Handler(Looper.getMainLooper());
-              private WindowManager wm;
-              private AudioManager audio;
-              private Pad pad;
-              private float dp;
-
-              // Lock gesture: volume changes that alternate in direction.
-              private int last;
-              private int base;
-              private int count;
-              private int need;
-              private int direction;
-              private long lastTime;
-              private long quietUntil;
-
-              // Volume keys while locked.
-              private boolean upHeld;
-              private boolean downHeld;
-              private boolean combo;
-              private boolean stepped;
-              private boolean releasing;
-              private int before;
-
-              private final BroadcastReceiver receiver = new BroadcastReceiver() {
-                  @Override
-                  public void onReceive(Context c, Intent i) {
-                      if (Intent.ACTION_SCREEN_OFF.equals(i.getAction())) {
-                          unlock();
-                      } else if (i.getIntExtra(STREAM, -1) == AudioManager.STREAM_MUSIC) {
-                          volumeChanged();
-                      }
-                  }
-              };
-
-              private final Runnable restore = new Runnable() {
-                  @Override
-                  public void run() {
-                      setVolume(base);
-                  }
-              };
-
-              private final Runnable forceUnlock = new Runnable() {
-                  @Override
-                  public void run() {
-                      unlock();
-                  }
-              };
-
-              private final Runnable comboDone = new Runnable() {
-                  @Override
-                  public void run() {
-                      // The window goes away only after both keys are released,
-                      // otherwise the player would receive the rest of the long press.
-                      releasing = true;
-                      buzz(false);
-                      main.postDelayed(forceUnlock, 2500);
-                  }
-              };
-
-              private final Runnable step = new Runnable() {
-                  @Override
-                  public void run() {
-                      if (upHeld == downHeld) return;
-                      adjust();
-                      main.postDelayed(this, stepped ? 90 : 350);
-                      stepped = true;
-                  }
-              };
-
-              @Override
-              public IBinder onBind(Intent intent) {
-                  return null;
+          public class HoldTile extends TileService {
+              // Tells the system to redraw the tile after the lock state has changed.
+              static void update(Context c) {
+                  requestListeningState(c, new ComponentName(c, HoldTile.class));
               }
 
-              @Override
-              public void onCreate() {
-                  super.onCreate();
-                  wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-                  audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-                  dp = getResources().getDisplayMetrics().density;
-                  last = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                  IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_OFF);
-                  f.addAction(VOLUME_CHANGED);
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED);
-                  } else {
-                      registerReceiver(receiver, f);
-                  }
-              }
-
-              @Override
-              public int onStartCommand(Intent intent, int flags, int id) {
-                  if (intent != null && STOP.equals(intent.getAction())) {
-                      stopSelf();
-                      return START_NOT_STICKY;
-                  }
-                  startForeground(1, notification());
-                  if (!Settings.canDrawOverlays(this)) {
-                      stopSelf();
-                      return START_NOT_STICKY;
-                  }
-                  running = true;
-                  return START_NOT_STICKY;
-              }
-
-              @Override
-              public void onDestroy() {
-                  running = false;
-                  unregisterReceiver(receiver);
-                  unlock();
-                  main.removeCallbacksAndMessages(null);
-                  super.onDestroy();
-              }
-
-              private Notification notification() {
-                  NotificationManager nm =
-                          (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                  nm.createNotificationChannel(new NotificationChannel(
-                          "hold", "HOLD Volume", NotificationManager.IMPORTANCE_LOW));
-                  PendingIntent open = PendingIntent.getActivity(this, 0,
-                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-                  PendingIntent stop = PendingIntent.getService(this, 1,
-                          new Intent(this, HoldService.class).setAction(STOP),
-                          PendingIntent.FLAG_IMMUTABLE);
-                  return new Notification.Builder(this, "hold")
-                          .setSmallIcon(android.R.drawable.ic_lock_lock)
-                          .setContentTitle("HOLD Volume увімкнено")
-                          .setContentText("Заблокувати екран: гучність + − + −")
-                          .setContentIntent(open)
-                          .setOngoing(true)
-                          .addAction(new Notification.Action.Builder(
-                                  null, "Вимкнути", stop).build())
-                          .build();
-              }
-
-              // ---- Lock gesture ----
-
-              private void volumeChanged() {
-                  int now = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                  int prev = last;
-                  last = now;
-                  long time = SystemClock.uptimeMillis();
-                  if (now == prev || !running || pad != null || time < quietUntil) return;
-                  int d = now > prev ? 1 : -1;
-                  if (count > 0 && d != direction && time - lastTime <= GAP_MS) {
-                      count++;
-                  } else {
-                      count = 1;
-                      base = prev;
-                      // At the loudest or quietest level one of the four presses changes nothing.
-                      boolean edge = prev == audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                              || prev == 0;
-                      need = edge ? 3 : 4;
-                  }
-                  direction = d;
-                  lastTime = time;
-                  if (count >= need && canLock()) lock();
-              }
-
-              private boolean canLock() {
-                  KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                  PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                  return pm.isInteractive() && !km.isKeyguardLocked()
-                          && Settings.canDrawOverlays(this);
-              }
-
-              private void lock() {
-                  count = 0;
-                  resetKeys();
-                  quietUntil = SystemClock.uptimeMillis() + 700;
-                  WindowManager.LayoutParams p = new WindowManager.LayoutParams(
-                          WindowManager.LayoutParams.MATCH_PARENT,
-                          WindowManager.LayoutParams.MATCH_PARENT,
-                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                          // Focus is taken on purpose: it brings the volume keys and Back here.
-                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                          PixelFormat.TRANSLUCENT);
-                  p.gravity = Gravity.TOP | Gravity.LEFT;
-                  if (Build.VERSION.SDK_INT >= 28) {
-                      p.layoutInDisplayCutoutMode =
-                              WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-                  }
-                  pad = new Pad(this);
-                  wm.addView(pad, p);
-                  buzz(true);
-                  main.postDelayed(restore, 500);
-              }
-
-              private void unlock() {
-                  resetKeys();
-                  count = 0;
-                  if (pad == null) return;
-                  quietUntil = SystemClock.uptimeMillis() + 700;
-                  wm.removeView(pad);
-                  pad = null;
-              }
-
-              // ---- Volume keys while locked ----
-
-              private void key(KeyEvent e) {
-                  boolean up = e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP;
-                  if (e.getAction() == KeyEvent.ACTION_DOWN) {
-                      if (up ? upHeld : downHeld) return;
-                      // The last press of the lock gesture may still arrive here.
-                      if (e.getRepeatCount() > 0
-                              || SystemClock.uptimeMillis() < quietUntil) return;
-                      if (!upHeld && !downHeld) {
-                          combo = false;
-                          stepped = false;
-                          before = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                          main.postDelayed(step, 150);
-                      }
-                      if (up) upHeld = true;
-                      else downHeld = true;
-                      if (upHeld && downHeld) {
-                          combo = true;
-                          main.removeCallbacks(step);
-                          main.postDelayed(comboDone, COMBO_MS);
-                      }
-                  } else if (e.getAction() == KeyEvent.ACTION_UP) {
-                      if (!(up ? upHeld : downHeld)) return;
-                      main.removeCallbacks(step);
-                      main.removeCallbacks(comboDone);
-                      if (!combo && !stepped) adjust();
-                      if (up) upHeld = false;
-                      else downHeld = false;
-                      if (!upHeld && !downHeld && releasing) {
-                          int volume = before;
-                          unlock();
-                          setVolume(volume);
-                      }
-                  }
-              }
-
-              private void resetKeys() {
-                  main.removeCallbacks(step);
-                  main.removeCallbacks(comboDone);
-                  main.removeCallbacks(forceUnlock);
-                  upHeld = false;
-                  downHeld = false;
-                  combo = false;
-                  releasing = false;
-              }
-
-              private void adjust() {
-                  audio.adjustSuggestedStreamVolume(
-                          upHeld ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
-                          AudioManager.USE_DEFAULT_STREAM_TYPE, AudioManager.FLAG_SHOW_UI);
-              }
-
-              private void setVolume(int value) {
-                  try {
-                      if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != value) {
-                          audio.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
-                      }
-                  } catch (SecurityException ignored) {
-                      // Do Not Disturb can forbid it; the volume then stays as it is.
-                  }
-              }
-
-              private void buzz(boolean locked) {
-                  Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-                  long[] once = {0, 70};
-                  long[] twice = {0, 50, 90, 50};
-                  v.vibrate(VibrationEffect.createWaveform(locked ? once : twice, -1),
-                          new AudioAttributes.Builder()
-                                  .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
-                                  .build());
-              }
-
-              // ---- Locked screen ----
-
-              class Pad extends View {
-                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-                  private final float size = 64 * dp;
-                  private boolean visible = true;
-                  private int finger = -1;
-                  private long since;
-
-                  private final Runnable fade = new Runnable() {
-                      @Override
-                      public void run() {
-                          visible = false;
-                          invalidate();
-                      }
-                  };
-
-                  private final Runnable tick = new Runnable() {
-                      @Override
-                      public void run() {
-                          if (finger < 0) return;
-                          if (SystemClock.uptimeMillis() - since >= HOLD_MS) {
-                              finger = -1;
-                              buzz(false);
-                              unlock();
-                          } else {
-                              invalidate();
-                              postOnAnimation(this);
-                          }
-                      }
-                  };
-
-                  Pad(Context c) {
-                      super(c);
-                      setFocusable(true);
-                      setFocusableInTouchMode(true);
-                      hideBars();
-                  }
-
-                  private void hideBars() {
-                      setSystemUiVisibility(SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                              | SYSTEM_UI_FLAG_FULLSCREEN
-                              | SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                              | SYSTEM_UI_FLAG_LAYOUT_STABLE
-                              | SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                              | SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
-                  }
-
-                  private void wake() {
-                      visible = true;
-                      removeCallbacks(fade);
-                      postDelayed(fade, SHOW_MS);
-                      invalidate();
-                  }
-
-                  @Override
-                  protected void onAttachedToWindow() {
-                      super.onAttachedToWindow();
-                      requestFocus();
-                      wake();
-                  }
-
-                  @Override
-                  protected void onDetachedFromWindow() {
-                      finger = -1;
-                      removeCallbacks(fade);
-                      removeCallbacks(tick);
-                      super.onDetachedFromWindow();
-                  }
-
-                  @Override
-                  public void onWindowFocusChanged(boolean has) {
-                      super.onWindowFocusChanged(has);
-                      if (has) hideBars();
-                  }
-
-                  @Override
-                  protected void onLayout(boolean changed, int l, int t, int r, int b) {
-                      super.onLayout(changed, l, t, r, b);
-                      if (Build.VERSION.SDK_INT >= 29) {
-                          setSystemGestureExclusionRects(
-                                  Collections.singletonList(new Rect(0, 0, r - l, b - t)));
-                      }
-                  }
-
-                  @Override
-                  public boolean dispatchKeyEvent(KeyEvent e) {
-                      switch (e.getKeyCode()) {
-                          case KeyEvent.KEYCODE_VOLUME_UP:
-                          case KeyEvent.KEYCODE_VOLUME_DOWN:
-                              if (pad == this) key(e);
-                              return true;
-                          case KeyEvent.KEYCODE_BACK:
-                              return true;
-                          default:
-                              return super.dispatchKeyEvent(e);
-                      }
-                  }
-
-                  private float centerX() {
-                      return getWidth() - size;
-                  }
-
-                  private float centerY() {
-                      return getHeight() / 2f;
-                  }
-
-                  @Override
-                  protected void onDraw(Canvas c) {
-                      if (!visible && finger < 0) return;
-                      drawHint(c);
-                      drawButton(c);
-                  }
-
-                  private void drawHint(Canvas c) {
-                      float x = getWidth() / 2f;
-                      float y = getHeight() * 0.8f;
-                      String text = "Затисни гучність + і − разом";
-                      paint.setTextAlign(Paint.Align.CENTER);
-                      paint.setFakeBoldText(false);
-                      paint.setTextSize(16 * dp);
-                      float half = paint.measureText(text) / 2 + 20 * dp;
-                      paint.setStyle(Paint.Style.FILL);
-                      paint.setColor(0xDD20242A);
-                      c.drawRoundRect(x - half, y - 34 * dp, x + half, y + 34 * dp,
-                              20 * dp, 20 * dp, paint);
-                      paint.setColor(0xFF6BB8FF);
-                      c.drawText("Екран заблоковано", x, y - 6 * dp, paint);
-                      paint.setColor(0xFFFFFFFF);
-                      c.drawText(text, x, y + 18 * dp, paint);
-                  }
-
-                  private void drawButton(Canvas c) {
-                      float x = centerX();
-                      float y = centerY();
-                      float line = size * 0.07f;
-                      float r = size / 2f - line;
-                      paint.setStyle(Paint.Style.FILL);
-                      paint.setColor(0xDD1674CC);
-                      c.drawCircle(x, y, r, paint);
-                      paint.setColor(0xFFFFFFFF);
-                      paint.setTextAlign(Paint.Align.CENTER);
-                      paint.setFakeBoldText(true);
-                      paint.setTextSize(size * 0.24f);
-                      c.drawText("HOLD", x, y + size * 0.085f, paint);
-                      if (finger >= 0) {
-                          float part = Math.min(1f,
-                                  (SystemClock.uptimeMillis() - since) / (float) HOLD_MS);
-                          paint.setStyle(Paint.Style.STROKE);
-                          paint.setStrokeWidth(line);
-                          c.drawArc(x - r, y - r, x + r, y + r, -90, 360 * part, false, paint);
-                      }
-                  }
-
-                  private boolean onButton(MotionEvent e, int i) {
-                      return Math.hypot(e.getX(i) - centerX(), e.getY(i) - centerY()) < size * 0.7;
-                  }
-
-                  @Override
-                  public boolean onTouchEvent(MotionEvent e) {
-                      wake();
-                      int i = e.getActionIndex();
-                      switch (e.getActionMasked()) {
-                          case MotionEvent.ACTION_DOWN:
-                          case MotionEvent.ACTION_POINTER_DOWN:
-                              if (finger < 0 && onButton(e, i)) {
-                                  finger = e.getPointerId(i);
-                                  since = SystemClock.uptimeMillis();
-                                  postOnAnimation(tick);
+              // Android 13 and newer can offer to add the tile, so nobody has to look for it.
+              static void offer(Context c) {
+                  if (Build.VERSION.SDK_INT < 33) return;
+                  StatusBarManager bar =
+                          (StatusBarManager) c.getSystemService(Context.STATUS_BAR_SERVICE);
+                  bar.requestAddTileService(new ComponentName(c, HoldTile.class), "HOLD",
+                          Icon.createWithResource(c, R.drawable.tile), c.getMainExecutor(),
+                          new Consumer<Integer>() {
+                              @Override
+                              public void accept(Integer result) {
                               }
-                              break;
-                          case MotionEvent.ACTION_MOVE:
-                              int at = finger < 0 ? -1 : e.findPointerIndex(finger);
-                              if (at >= 0 && !onButton(e, at)) finger = -1;
-                              break;
-                          case MotionEvent.ACTION_POINTER_UP:
-                              if (e.getPointerId(i) == finger) finger = -1;
-                              break;
-                          case MotionEvent.ACTION_UP:
-                          case MotionEvent.ACTION_CANCEL:
-                              finger = -1;
-                              break;
-                          default:
-                              break;
-                      }
-                      if (finger < 0) removeCallbacks(tick);
-                      return true;
+                          });
+              }
+
+              @Override
+              public void onStartListening() {
+                  super.onStartListening();
+                  draw(HoldService.isLocked());
+              }
+
+              @Override
+              public void onClick() {
+                  super.onClick();
+                  if (HoldService.instance != null) {
+                      HoldService.instance.toggleLock();
+                      draw(HoldService.isLocked());
+                      return;
                   }
+                  if (Settings.canDrawOverlays(this)) {
+                      try {
+                          startForegroundService(new Intent(this, HoldService.class)
+                                  .putExtra("lock", true));
+                          draw(true);
+                          return;
+                      } catch (IllegalStateException e) {
+                          // The system refused a background start: open the app instead.
+                      }
+                  }
+                  openApp();
+              }
+
+              @SuppressWarnings("deprecation")
+              private void openApp() {
+                  Intent app = new Intent(this, MainActivity.class)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startActivityAndCollapse(android.app.PendingIntent.getActivity(this, 2, app,
+                              android.app.PendingIntent.FLAG_IMMUTABLE));
+                  } else {
+                      startActivityAndCollapse(app);
+                  }
+              }
+
+              private void draw(boolean locked) {
+                  Tile tile = getQsTile();
+                  if (tile == null) return;
+                  tile.setLabel("HOLD");
+                  tile.setState(locked ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+                  tile.updateTile();
               }
           }
           EOF
+          python3 - <<'PY'
+          def edit(path, pairs):
+              text = open(path, encoding='utf-8').read()
+              for old, new in pairs:
+                  assert text.count(old) == 1, (path, old, text.count(old))
+                  text = text.replace(old, new)
+              open(path, 'w', encoding='utf-8').write(text)
+
+          edit('AndroidManifest.xml', [
+              ('android:versionCode="1" android:versionName="1.0"',
+               'android:versionCode="2" android:versionName="1.1"'),
+              ('</application>',
+               '''    <service android:name=".HoldTile" android:exported="true"
+                  android:label="HOLD" android:icon="@drawable/tile"
+                  android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+                  <intent-filter>
+                      <action android:name="android.service.quicksettings.action.QS_TILE" />
+                  </intent-filter>
+              </service>
+              </application>'''),
+          ])
+          edit('src/ua/hold/volume/MainActivity.java', [
+              ('            refresh(true);\n', '            refresh(true);\n            HoldTile.offer(this);\n'),
+              ('"Заблокувати: швидко натисни гучність  +  −  +  −\\n\\n"',
+               '"Заблокувати: відкрий шторку, натисни плитку HOLD і закрий шторку. "\n'
+               '                + "Або швидко натисни гучність  +  −  +  −\\n\\n"'),
+          ])
+          edit('src/ua/hold/volume/HoldService.java', [
+              ('    static boolean running;\n',
+               '''    static boolean running;
+              static HoldService instance;
+
+              static boolean isLocked() {
+                  return instance != null && instance.pad != null;
+              }
+
+              void toggleLock() {
+                  if (pad != null) {
+                      unlock();
+                      buzz(false);
+                  } else if (canLock()) {
+                      base = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+                      lock();
+                  }
+              }
+
+          '''),
+              ('        running = true;\n',
+               '''        running = true;
+                  instance = this;
+                  if (intent != null && intent.getBooleanExtra("lock", false) && pad == null) {
+                      toggleLock();
+                  }
+          '''),
+              ('        running = false;\n',
+               '        running = false;\n        instance = null;\n'),
+              ('        main.postDelayed(restore, 500);\n',
+               '        main.postDelayed(restore, 500);\n        HoldTile.update(this);\n'),
+              ('        pad = null;\n',
+               '        pad = null;\n        HoldTile.update(this);\n'),
+              # Show the hint when the notification shade closes and the lock takes over.
+              ('            if (has) hideBars();\n',
+               '''            if (has) {
+                          hideBars();
+                          wake();
+                      }
+          '''),
+          ])
+          PY
 
       - name: Build APK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
           BT="$ANDROID_HOME/build-tools/34.0.0"
           JAR="$ANDROID_HOME/platforms/android-34/android.jar"
-          mkdir -p classes dex
+          mkdir -p classes dex gen
           "$BT/aapt2" compile --dir res -o res.zip
-          "$BT/aapt2" link -o base.apk -I "$JAR" --manifest AndroidManifest.xml res.zip
-          javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" -d classes $(find src -name '*.java')
+          "$BT/aapt2" link -o base.apk -I "$JAR" --java gen --manifest AndroidManifest.xml res.zip
+          javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" -d classes $(find src gen -name '*.java')
           "$BT/d8" --lib "$JAR" --min-api 26 --output dex $(find classes -name '*.class')
           (cd dex && zip -q ../base.apk classes.dex)
           "$BT/zipalign" -f 4 base.apk aligned.apk
