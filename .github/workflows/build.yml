@@ -23,50 +23,93 @@ jobs:
           path: key.jks
           key: hold-shade-key
 
-      # Version 1.0 is in the build.yml of tag v6; this file makes 1.1 from it.
-      - name: Take sources of v6
+      # Version 1.0 is in tag v6 and the changes for 1.1 are in tag v7; this file makes 1.2.
+      - name: Take sources of v6 and v7
         run: |
           git show v6:.github/workflows/build.yml > v6.yml
+          git show v7:.github/workflows/build.yml > v7.yml
           python3 - <<'PY'
           import textwrap
-          text = open('v6.yml', encoding='utf-8').read()
-          part = text.split('      - name: Create sources\n        run: |\n')[1]
-          part = part.split('      - name: Build APK')[0]
-          open('v6.sh', 'w', encoding='utf-8').write(textwrap.dedent(part))
+          for name, step in (('v6', 'Create sources'), ('v7', 'Add status and moving slider')):
+              text = open(name + '.yml', encoding='utf-8').read()
+              part = text.split('      - name: ' + step + '\n        run: |\n')[1]
+              part = part.split('      - name: Build APK')[0]
+              open(name + '.sh', 'w', encoding='utf-8').write(textwrap.dedent(part))
           PY
           bash -e v6.sh
+          bash -e v7.sh
 
-      - name: Add status and moving slider
+      - name: Make the toggle in the app work
         run: |
           cat > main.txt <<'EOF'
-              private final Runnable poll = new Runnable() {
+              private static final int[] FRAMES = {R.drawable.tile0, R.drawable.tile1,
+                      R.drawable.tile2, R.drawable.tile3, R.drawable.tile4};
+              private int knob = -1;
+              private int target;
+
+              private final Runnable slide = new Runnable() {
                   @Override
                   public void run() {
-                      refresh();
-                      info.postDelayed(this, 500);
+                      if (knob < 0) knob = target;
+                      else if (knob < target) knob++;
+                      else if (knob > target) knob--;
+                      slider.setImageResource(FRAMES[knob]);
+                      if (knob != target) slider.postDelayed(this, 40);
                   }
               };
 
-              @Override
-              protected void onResume() {
-                  super.onResume();
-                  if (Settings.canDrawOverlays(this) && HoldService.instance == null) {
-                      startForegroundService(new Intent(this, HoldService.class));
-                  }
-                  poll.run();
-              }
-
-              @Override
-              protected void onPause() {
-                  info.removeCallbacks(poll);
-                  super.onPause();
-              }
-
-              private void show(String text, int color, boolean locked) {
+              private void show(String text, int color, boolean on) {
                   status.setText(text);
                   status.setTextColor(color);
-                  slider.setImageResource(locked ? R.drawable.tile4 : R.drawable.tile0);
                   slider.setColorFilter(color);
+                  slider.setContentDescription(on ? "Прибрати HOLD зі шторки" : "Додати HOLD у шторку");
+                  int want = on ? 4 : 0;
+                  if (knob >= 0 && want == target) return;
+                  target = want;
+                  slider.removeCallbacks(slide);
+                  slide.run();
+              }
+
+              private ComponentName tileName() {
+                  return new ComponentName(this, HoldTile.class);
+              }
+
+              private boolean tileAllowed() {
+                  return getPackageManager().getComponentEnabledSetting(tileName())
+                          != PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+              }
+
+              private void allowTile(boolean allow) {
+                  getPackageManager().setComponentEnabledSetting(tileName(), allow
+                          ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                          : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                          PackageManager.DONT_KILL_APP);
+              }
+
+              private void flip() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      button.performClick();
+                      return;
+                  }
+                  if (tileAllowed() && HoldTile.isAdded(this)) {
+                      // Android has no call to remove a tile, so the tile itself is switched off.
+                      stopService(new Intent(this, HoldService.class));
+                      allowTile(false);
+                      HoldTile.remember(this, false);
+                  } else {
+                      allowTile(true);
+                      if (HoldService.instance == null) {
+                          startForegroundService(new Intent(this, HoldService.class));
+                      }
+                      // The system needs a moment to notice that the tile is back.
+                      slider.postDelayed(new Runnable() {
+                          @Override
+                          public void run() {
+                              HoldTile.offer(MainActivity.this);
+                          }
+                      }, 500);
+                  }
+                  refresh();
               }
 
               private void refresh() {
@@ -77,106 +120,28 @@ jobs:
                       button.setVisibility(View.VISIBLE);
                       return;
                   }
-                  boolean tile = getSharedPreferences("hold", MODE_PRIVATE)
-                          .getBoolean("tile", false);
-                  if (HoldService.isLocked()) {
-                      show("Екран заблоковано", 0xFFFF7A1A, true);
-                  } else if (HoldService.instance == null) {
-                      show("HOLD вимкнено", 0xFFE5534B, false);
-                  } else if (!tile) {
-                      show("Додай кнопку в шторку", 0xFFE0A100, false);
+                  button.setVisibility(View.GONE);
+                  if (tileAllowed() && HoldTile.isAdded(this)) {
+                      if (HoldService.isLocked()) show("Екран заблоковано", 0xFFFF7A1A, true);
+                      else show("HOLD у шторці", 0xFFFF7A1A, true);
+                      info.setText("Заблокувати: відкрий шторку, натисни HOLD і закрий її.\n\n"
+                              + "Розблокувати: проведи від верхнього краю вниз "
+                              + "і знову натисни HOLD.\n\n"
+                              + "Якщо шторка не відкривається, вимкни екран бічною кнопкою: "
+                              + "блокування зніметься.");
                   } else {
-                      show("HOLD працює", 0xFF2EA85A, false);
+                      show("HOLD немає у шторці", 0xFF8A9099, false);
+                      info.setText(Build.VERSION.SDK_INT >= 33 || !tileAllowed()
+                              ? "Натисни перемикач, щоб додати кнопку HOLD у шторку."
+                              : "Відкрий шторку повністю, натисни редагування "
+                              + "і перетягни HOLD до інших кнопок.");
                   }
-                  info.setText("Заблокувати: відкрий шторку, натисни HOLD і закрий її.\n\n"
-                          + "Розблокувати: проведи від верхнього краю вниз і знову натисни HOLD.\n\n"
-                          + "Якщо шторка не відкривається, вимкни екран бічною кнопкою: "
-                          + "блокування зніметься."
-                          + (tile || Build.VERSION.SDK_INT >= 33 ? ""
-                          : "\n\nЩоб додати кнопку: відкрий шторку повністю, "
-                          + "натисни редагування і перетягни HOLD."));
-                  button.setText("Додати кнопку в шторку");
-                  button.setVisibility(!tile && Build.VERSION.SDK_INT >= 33
-                          ? View.VISIBLE : View.GONE);
-              }
-          }
-          EOF
-          cat > tile.txt <<'EOF'
-              // The tile the system shows right now, if the shade is open.
-              private static HoldTile current;
-              // Slider position on the icon: 0 is left (free), 4 is right (locked).
-              private static int knob;
-              private static final int[] FRAMES = {R.drawable.tile0, R.drawable.tile1,
-                      R.drawable.tile2, R.drawable.tile3, R.drawable.tile4};
-
-              private final Handler main = new Handler(Looper.getMainLooper());
-              private int target;
-
-              private final Runnable slide = new Runnable() {
-                  @Override
-                  public void run() {
-                      if (knob < target) knob++;
-                      else if (knob > target) knob--;
-                      paint();
-                      if (knob != target) main.postDelayed(this, 45);
-                  }
-              };
-
-              static void update(Context c) {
-                  if (current != null) current.draw(HoldService.isLocked());
-              }
-
-              private void remember(boolean added) {
-                  getSharedPreferences("hold", MODE_PRIVATE).edit()
-                          .putBoolean("tile", added).apply();
-              }
-
-              @Override
-              public void onTileAdded() {
-                  super.onTileAdded();
-                  remember(true);
-              }
-
-              @Override
-              public void onTileRemoved() {
-                  super.onTileRemoved();
-                  remember(false);
-              }
-
-              @Override
-              public void onStopListening() {
-                  if (current == this) current = null;
-                  super.onStopListening();
-              }
-
-              @Override
-              public void onDestroy() {
-                  if (current == this) current = null;
-                  main.removeCallbacks(slide);
-                  super.onDestroy();
-              }
-
-              private void draw(boolean locked) {
-                  target = locked ? 4 : 0;
-                  main.removeCallbacks(slide);
-                  slide.run();
-              }
-
-              private void paint() {
-                  Tile tile = getQsTile();
-                  if (tile == null) return;
-                  boolean locked = target == 4;
-                  tile.setLabel("HOLD");
-                  tile.setIcon(Icon.createWithResource(this, FRAMES[knob]));
-                  tile.setState(locked ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
-                  if (Build.VERSION.SDK_INT >= 29) {
-                      tile.setSubtitle(locked ? "Заблоковано" : "Вимкнено");
-                  }
-                  tile.updateTile();
               }
           }
           EOF
           python3 - <<'PY'
+          import re
+
           def read(path):
               return open(path, encoding='utf-8').read()
 
@@ -187,56 +152,58 @@ jobs:
                   text = text.replace(old, new)
               open(path, 'w', encoding='utf-8').write(text)
 
-          # Five positions of the slider.
-          icon = read('res/drawable/tile.xml')
-          assert icon.count('M16,8a4') == 1 or icon.count('zM16,8a4') == 1
-          for i in range(5):
-              open('res/drawable/tile%d.xml' % i, 'w', encoding='utf-8').write(
-                  icon.replace('M16,8a4', 'M%d,8a4' % (8 + 2 * i)))
-
           edit('AndroidManifest.xml', [
-              ('android:versionCode="1" android:versionName="1.0"',
-               'android:versionCode="2" android:versionName="1.1"'),
-              ('android:icon="@drawable/tile"', 'android:icon="@drawable/tile0"'),
+              ('android:versionCode="2" android:versionName="1.1"',
+               'android:versionCode="3" android:versionName="1.2"'),
           ])
 
           path = 'src/ua/hold/shade/MainActivity.java'
           text = read(path)
-          head = text[:text.index('    @Override\n    protected void onResume()')]
+          text = text[:text.index('    private void show(String text')] + read('main.txt')
           edit(path, [
-              ('import android.widget.Button;\n',
-               'import android.widget.Button;\nimport android.widget.ImageView;\n'),
-              ('    private TextView info;\n',
-               '    private TextView info;\n    private TextView status;\n    private ImageView slider;\n'),
-              ('        box.addView(info);\n',
-               '''        slider = new ImageView(this);
-                  slider.setAdjustViewBounds(true);
-                  box.addView(slider, new LinearLayout.LayoutParams(p * 5, p * 5));
-                  status = new TextView(this);
-                  status.setTextSize(24);
-                  status.setGravity(Gravity.CENTER);
-                  status.setPadding(0, 0, 0, p);
-                  box.addView(status);
-                  box.addView(info);
+              ('import android.content.Intent;\n',
+               'import android.content.ComponentName;\nimport android.content.Intent;\n'
+               'import android.content.pm.PackageManager;\n'),
+              ('        slider.setAdjustViewBounds(true);\n',
+               '''        slider.setAdjustViewBounds(true);
+                  slider.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          flip();
+                      }
+                  });
           '''),
-          ], head + read('main.txt'))
+              ('if (Settings.canDrawOverlays(this) && HoldService.instance == null) {',
+               'if (Settings.canDrawOverlays(this) && tileAllowed()\n'
+               '                && HoldService.instance == null) {'),
+          ], text)
 
           path = 'src/ua/hold/shade/HoldTile.java'
-          text = read(path)
-          text = text[:text.index('    private void draw(boolean locked)')] + read('tile.txt')
+          text, n = re.subn(
+              r'if \(result == StatusBarManager\.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED\) \{.*?\n\s*\}',
+              'if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED\n'
+              '                                || result == StatusBarManager'
+              '.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {\n'
+              '                            remember(c, true);\n'
+              '                        }',
+              read(path), flags=re.S)
+          assert n == 1
           edit(path, [
-              ('''    // Tells the system to redraw the tile after the lock state has changed.
-              static void update(Context c) {
-                  requestListeningState(c, new ComponentName(c, HoldTile.class));
+              ('''    private void remember(boolean added) {
+                  getSharedPreferences("hold", MODE_PRIVATE).edit()
+                          .putBoolean("tile", added).apply();
+              }
+          ''', '''    static void remember(Context c, boolean added) {
+                  c.getSharedPreferences("hold", MODE_PRIVATE).edit()
+                          .putBoolean("tile", added).apply();
               }
 
-          ''', ''),
-              ('import android.os.Build;\n',
-               'import android.os.Build;\nimport android.os.Handler;\nimport android.os.Looper;\n'),
-              ('createWithResource(c, R.drawable.tile)', 'createWithResource(c, R.drawable.tile0)'),
-              ('        super.onStartListening();\n',
-               '        super.onStartListening();\n        current = this;\n        remember(true);\n'),
-          ], text)
+              static boolean isAdded(Context c) {
+                  return c.getSharedPreferences("hold", MODE_PRIVATE).getBoolean("tile", false);
+              }
+          '''),
+          ], text.replace('remember(true);', 'remember(this, true);')
+                 .replace('remember(false);', 'remember(this, false);'))
           PY
 
       - name: Build APK
@@ -258,4 +225,4 @@ jobs:
       - name: Publish APK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${{ github.run_number }}" HOLD-Shade.apk --repo "$GITHUB_REPOSITORY" --title "HOLD 1.1 (${{ github.run_number }})" --notes "HOLD-Shade.apk"
+        run: gh release create "v${{ github.run_number }}" HOLD-Shade.apk --repo "$GITHUB_REPOSITORY" --title "HOLD 1.2 (${{ github.run_number }})" --notes "HOLD-Shade.apk"
