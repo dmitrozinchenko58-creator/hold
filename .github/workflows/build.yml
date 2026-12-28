@@ -8,6 +8,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      # Must come before the cache step: checkout empties the folder.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -19,496 +23,221 @@ jobs:
           path: key.jks
           key: hold-shade-key
 
-      - name: Create sources
+      # Version 1.0 is in the build.yml of tag v6; this file makes 1.1 from it.
+      - name: Take sources of v6
         run: |
-          mkdir -p src/ua/hold/shade res/drawable
-          cat > AndroidManifest.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="ua.hold.shade" android:versionCode="1" android:versionName="1.0">
-              <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
-              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-              <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
-              <uses-permission android:name="android.permission.VIBRATE" />
-              <application android:label="HOLD" android:icon="@drawable/icon"
-                  android:theme="@android:style/Theme.DeviceDefault">
-                  <activity android:name=".MainActivity" android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-                  <service android:name=".HoldService" android:exported="false"
-                      android:foregroundServiceType="specialUse">
-                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                          android:value="Blocks accidental touches, controlled by a quick settings tile" />
-                  </service>
-                  <service android:name=".HoldTile" android:exported="true"
-                      android:label="HOLD" android:icon="@drawable/tile"
-                      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
-                      <intent-filter>
-                          <action android:name="android.service.quicksettings.action.QS_TILE" />
-                      </intent-filter>
-                  </service>
-              </application>
-          </manifest>
-          EOF
-          cat > res/drawable/icon.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="48dp" android:height="48dp"
-              android:viewportWidth="48" android:viewportHeight="48">
-              <path android:fillColor="#FF20242A"
-                  android:pathData="M24,2a22,22 0 1,0 0.01,0z" />
-              <path android:fillColor="#FFFF7A1A"
-                  android:pathData="M17,16h14a8,8 0 0,1 0,16h-14a8,8 0 0,1 0,-16z" />
-              <path android:fillColor="#FFFFFFFF"
-                  android:pathData="M31,18a6,6 0 1,0 0.01,0z" />
-          </vector>
-          EOF
-          cat > res/drawable/tile.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp" android:height="24dp"
-              android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
-                  android:pathData="M8,6h8a6,6 0 0,1 0,12h-8a6,6 0 0,1 0,-12zM16,8a4,4 0 1,0 0.01,0z" />
-          </vector>
-          EOF
-          cat > src/ua/hold/shade/MainActivity.java <<'EOF'
-          package ua.hold.shade;
+          git show v6:.github/workflows/build.yml > v6.yml
+          python3 - <<'PY'
+          import textwrap
+          text = open('v6.yml', encoding='utf-8').read()
+          part = text.split('      - name: Create sources\n        run: |\n')[1]
+          part = part.split('      - name: Build APK')[0]
+          open('v6.sh', 'w', encoding='utf-8').write(textwrap.dedent(part))
+          PY
+          bash -e v6.sh
 
-          import android.app.Activity;
-          import android.content.Intent;
-          import android.net.Uri;
-          import android.os.Build;
-          import android.os.Bundle;
-          import android.provider.Settings;
-          import android.view.Gravity;
-          import android.view.View;
-          import android.widget.Button;
-          import android.widget.LinearLayout;
-          import android.widget.ScrollView;
-          import android.widget.TextView;
-
-          public class MainActivity extends Activity {
-              private TextView info;
-              private Button button;
-
-              @Override
-              protected void onCreate(Bundle state) {
-                  super.onCreate(state);
-                  int p = (int) (24 * getResources().getDisplayMetrics().density);
-                  LinearLayout box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  box.setGravity(Gravity.CENTER);
-                  box.setPadding(p, p, p, p);
-                  info = new TextView(this);
-                  info.setTextSize(18);
-                  info.setPadding(0, 0, 0, p);
-                  button = new Button(this);
-                  button.setTextSize(18);
-                  button.setText("Надати дозвіл");
-                  button.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          if (Settings.canDrawOverlays(MainActivity.this)) {
-                              HoldTile.offer(MainActivity.this);
-                          } else {
-                              startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                      Uri.parse("package:" + getPackageName())));
-                          }
-                      }
-                  });
-                  box.addView(info);
-                  box.addView(button);
-                  ScrollView scroll = new ScrollView(this);
-                  scroll.setFillViewport(true);
-                  scroll.addView(box);
-                  setContentView(scroll);
-              }
+      - name: Add status and moving slider
+        run: |
+          cat > main.txt <<'EOF'
+              private final Runnable poll = new Runnable() {
+                  @Override
+                  public void run() {
+                      refresh();
+                      info.postDelayed(this, 500);
+                  }
+              };
 
               @Override
               protected void onResume() {
                   super.onResume();
-                  if (!Settings.canDrawOverlays(this)) {
-                      info.setText("Спочатку дозволь додатку показуватися поверх інших вікон.");
-                      return;
-                  }
-                  if (HoldService.instance == null) {
+                  if (Settings.canDrawOverlays(this) && HoldService.instance == null) {
                       startForegroundService(new Intent(this, HoldService.class));
                   }
-                  info.setText("Готово! Керування у шторці.\n\n"
-                          + "Заблокувати: відкрий шторку, натисни HOLD і закрий її.\n\n"
+                  poll.run();
+              }
+
+              @Override
+              protected void onPause() {
+                  info.removeCallbacks(poll);
+                  super.onPause();
+              }
+
+              private void show(String text, int color, boolean locked) {
+                  status.setText(text);
+                  status.setTextColor(color);
+                  slider.setImageResource(locked ? R.drawable.tile4 : R.drawable.tile0);
+                  slider.setColorFilter(color);
+              }
+
+              private void refresh() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      show("Немає дозволу", 0xFFE5534B, false);
+                      info.setText("Дозволь додатку показуватися поверх інших вікон.");
+                      button.setText("Надати дозвіл");
+                      button.setVisibility(View.VISIBLE);
+                      return;
+                  }
+                  boolean tile = getSharedPreferences("hold", MODE_PRIVATE)
+                          .getBoolean("tile", false);
+                  if (HoldService.isLocked()) {
+                      show("Екран заблоковано", 0xFFFF7A1A, true);
+                  } else if (HoldService.instance == null) {
+                      show("HOLD вимкнено", 0xFFE5534B, false);
+                  } else if (!tile) {
+                      show("Додай кнопку в шторку", 0xFFE0A100, false);
+                  } else {
+                      show("HOLD працює", 0xFF2EA85A, false);
+                  }
+                  info.setText("Заблокувати: відкрий шторку, натисни HOLD і закрий її.\n\n"
                           + "Розблокувати: проведи від верхнього краю вниз і знову натисни HOLD.\n\n"
                           + "Якщо шторка не відкривається, вимкни екран бічною кнопкою: "
                           + "блокування зніметься."
-                          + (Build.VERSION.SDK_INT >= 33 ? "" : "\n\nЩоб додати кнопку: відкрий "
-                          + "шторку повністю, натисни редагування і перетягни HOLD."));
+                          + (tile || Build.VERSION.SDK_INT >= 33 ? ""
+                          : "\n\nЩоб додати кнопку: відкрий шторку повністю, "
+                          + "натисни редагування і перетягни HOLD."));
                   button.setText("Додати кнопку в шторку");
-                  button.setVisibility(Build.VERSION.SDK_INT >= 33 ? View.VISIBLE : View.GONE);
+                  button.setVisibility(!tile && Build.VERSION.SDK_INT >= 33
+                          ? View.VISIBLE : View.GONE);
               }
           }
           EOF
-          cat > src/ua/hold/shade/HoldTile.java <<'EOF'
-          package ua.hold.shade;
+          cat > tile.txt <<'EOF'
+              // The tile the system shows right now, if the shade is open.
+              private static HoldTile current;
+              // Slider position on the icon: 0 is left (free), 4 is right (locked).
+              private static int knob;
+              private static final int[] FRAMES = {R.drawable.tile0, R.drawable.tile1,
+                      R.drawable.tile2, R.drawable.tile3, R.drawable.tile4};
 
-          import android.app.PendingIntent;
-          import android.app.StatusBarManager;
-          import android.content.ComponentName;
-          import android.content.Context;
-          import android.content.Intent;
-          import android.graphics.drawable.Icon;
-          import android.os.Build;
-          import android.provider.Settings;
-          import android.service.quicksettings.Tile;
-          import android.service.quicksettings.TileService;
-          import android.widget.Toast;
-          import java.util.function.Consumer;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private int target;
 
-          public class HoldTile extends TileService {
-              // Tells the system to redraw the tile after the lock state has changed.
-              static void update(Context c) {
-                  requestListeningState(c, new ComponentName(c, HoldTile.class));
-              }
-
-              // Android 13 and newer can offer to add the tile, so nobody has to look for it.
-              static void offer(final Context c) {
-                  if (Build.VERSION.SDK_INT < 33) return;
-                  StatusBarManager bar =
-                          (StatusBarManager) c.getSystemService(Context.STATUS_BAR_SERVICE);
-                  bar.requestAddTileService(new ComponentName(c, HoldTile.class), "HOLD",
-                          Icon.createWithResource(c, R.drawable.tile), c.getMainExecutor(),
-                          new Consumer<Integer>() {
-                              @Override
-                              public void accept(Integer result) {
-                                  if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
-                                      Toast.makeText(c, "Кнопка HOLD вже є у шторці",
-                                              Toast.LENGTH_LONG).show();
-                                  }
-                              }
-                          });
-              }
-
-              @Override
-              public void onStartListening() {
-                  super.onStartListening();
-                  draw(HoldService.isLocked());
-              }
-
-              @Override
-              public void onClick() {
-                  super.onClick();
-                  if (HoldService.instance != null) {
-                      HoldService.instance.toggle();
-                      draw(HoldService.isLocked());
-                      return;
-                  }
-                  if (Settings.canDrawOverlays(this)) {
-                      try {
-                          startForegroundService(new Intent(this, HoldService.class)
-                                  .putExtra("lock", true));
-                          draw(true);
-                          return;
-                      } catch (IllegalStateException e) {
-                          // The system refused a background start: open the app instead.
-                      }
-                  }
-                  openApp();
-              }
-
-              @SuppressWarnings("deprecation")
-              private void openApp() {
-                  Intent app = new Intent(this, MainActivity.class)
-                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                  if (Build.VERSION.SDK_INT >= 34) {
-                      startActivityAndCollapse(PendingIntent.getActivity(
-                              this, 2, app, PendingIntent.FLAG_IMMUTABLE));
-                  } else {
-                      startActivityAndCollapse(app);
-                  }
-              }
-
-              private void draw(boolean locked) {
-                  Tile tile = getQsTile();
-                  if (tile == null) return;
-                  tile.setLabel("HOLD");
-                  tile.setState(locked ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
-                  tile.updateTile();
-              }
-          }
-          EOF
-          cat > src/ua/hold/shade/HoldService.java <<'EOF'
-          package ua.hold.shade;
-
-          import android.app.KeyguardManager;
-          import android.app.Notification;
-          import android.app.NotificationChannel;
-          import android.app.NotificationManager;
-          import android.app.PendingIntent;
-          import android.app.Service;
-          import android.content.BroadcastReceiver;
-          import android.content.Context;
-          import android.content.Intent;
-          import android.content.IntentFilter;
-          import android.graphics.Canvas;
-          import android.graphics.Paint;
-          import android.graphics.PixelFormat;
-          import android.graphics.Rect;
-          import android.media.AudioAttributes;
-          import android.os.Build;
-          import android.os.IBinder;
-          import android.os.VibrationEffect;
-          import android.os.Vibrator;
-          import android.provider.Settings;
-          import android.view.Gravity;
-          import android.view.KeyEvent;
-          import android.view.MotionEvent;
-          import android.view.View;
-          import android.view.WindowManager;
-          import java.util.Collections;
-
-          public class HoldService extends Service {
-              static HoldService instance;
-
-              private WindowManager wm;
-              private Pad pad;
-              private float dp;
-
-              private final BroadcastReceiver screenOff = new BroadcastReceiver() {
+              private final Runnable slide = new Runnable() {
                   @Override
-                  public void onReceive(Context c, Intent i) {
-                      unlock();
+                  public void run() {
+                      if (knob < target) knob++;
+                      else if (knob > target) knob--;
+                      paint();
+                      if (knob != target) main.postDelayed(this, 45);
                   }
               };
 
-              static boolean isLocked() {
-                  return instance != null && instance.pad != null;
+              static void update(Context c) {
+                  if (current != null) current.draw(HoldService.isLocked());
+              }
+
+              private void remember(boolean added) {
+                  getSharedPreferences("hold", MODE_PRIVATE).edit()
+                          .putBoolean("tile", added).apply();
               }
 
               @Override
-              public IBinder onBind(Intent intent) {
-                  return null;
+              public void onTileAdded() {
+                  super.onTileAdded();
+                  remember(true);
               }
 
               @Override
-              public void onCreate() {
-                  super.onCreate();
-                  wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-                  dp = getResources().getDisplayMetrics().density;
-                  registerReceiver(screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+              public void onTileRemoved() {
+                  super.onTileRemoved();
+                  remember(false);
               }
 
               @Override
-              public int onStartCommand(Intent intent, int flags, int id) {
-                  startForeground(1, notification());
-                  if (!Settings.canDrawOverlays(this)) {
-                      stopSelf();
-                      return START_NOT_STICKY;
-                  }
-                  instance = this;
-                  if (intent != null && intent.getBooleanExtra("lock", false) && pad == null) {
-                      toggle();
-                  }
-                  return START_NOT_STICKY;
+              public void onStopListening() {
+                  if (current == this) current = null;
+                  super.onStopListening();
               }
 
               @Override
               public void onDestroy() {
-                  unregisterReceiver(screenOff);
-                  unlock();
-                  instance = null;
+                  if (current == this) current = null;
+                  main.removeCallbacks(slide);
                   super.onDestroy();
               }
 
-              private Notification notification() {
-                  NotificationManager nm =
-                          (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                  nm.createNotificationChannel(new NotificationChannel(
-                          "hold", "HOLD", NotificationManager.IMPORTANCE_MIN));
-                  return new Notification.Builder(this, "hold")
-                          .setSmallIcon(R.drawable.tile)
-                          .setContentTitle("HOLD готовий")
-                          .setContentText("Кнопка HOLD у шторці")
-                          .setContentIntent(PendingIntent.getActivity(this, 0,
-                                  new Intent(this, MainActivity.class),
-                                  PendingIntent.FLAG_IMMUTABLE))
-                          .setOngoing(true)
-                          .build();
+              private void draw(boolean locked) {
+                  target = locked ? 4 : 0;
+                  main.removeCallbacks(slide);
+                  slide.run();
               }
 
-              void toggle() {
-                  if (pad != null) {
-                      unlock();
-                      buzz(false);
-                      return;
+              private void paint() {
+                  Tile tile = getQsTile();
+                  if (tile == null) return;
+                  boolean locked = target == 4;
+                  tile.setLabel("HOLD");
+                  tile.setIcon(Icon.createWithResource(this, FRAMES[knob]));
+                  tile.setState(locked ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      tile.setSubtitle(locked ? "Заблоковано" : "Вимкнено");
                   }
-                  KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                  if (km.isKeyguardLocked() || !Settings.canDrawOverlays(this)) return;
-                  WindowManager.LayoutParams p = new WindowManager.LayoutParams(
-                          WindowManager.LayoutParams.MATCH_PARENT,
-                          WindowManager.LayoutParams.MATCH_PARENT,
-                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                          // Focus is taken on purpose: it swallows the Back action.
-                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                          PixelFormat.TRANSLUCENT);
-                  p.gravity = Gravity.TOP | Gravity.LEFT;
-                  if (Build.VERSION.SDK_INT >= 28) {
-                      p.layoutInDisplayCutoutMode =
-                              WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-                  }
-                  pad = new Pad(this);
-                  wm.addView(pad, p);
-                  buzz(true);
-                  HoldTile.update(this);
-              }
-
-              private void unlock() {
-                  if (pad == null) return;
-                  wm.removeView(pad);
-                  pad = null;
-                  HoldTile.update(this);
-              }
-
-              private void buzz(boolean locked) {
-                  Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-                  long[] once = {0, 70};
-                  long[] twice = {0, 50, 90, 50};
-                  v.vibrate(VibrationEffect.createWaveform(locked ? once : twice, -1),
-                          new AudioAttributes.Builder()
-                                  .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
-                                  .build());
-              }
-
-              // The locked window covers the top edge, so the shade is opened from here.
-              // If the system refuses, a second swipe from the edge still opens it.
-              private void openShade() {
-                  try {
-                      Object bar = getSystemService("statusbar");
-                      bar.getClass().getMethod("expandSettingsPanel").invoke(bar);
-                  } catch (Exception ignored) {
-                      // Not available on this device.
-                  }
-              }
-
-              class Pad extends View {
-                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-                  private boolean visible;
-                  private boolean fromTop;
-                  private float startY;
-
-                  private final Runnable fade = new Runnable() {
-                      @Override
-                      public void run() {
-                          visible = false;
-                          invalidate();
-                      }
-                  };
-
-                  Pad(Context c) {
-                      super(c);
-                      setFocusable(true);
-                      setFocusableInTouchMode(true);
-                      hideBars();
-                  }
-
-                  private void hideBars() {
-                      setSystemUiVisibility(SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                              | SYSTEM_UI_FLAG_FULLSCREEN
-                              | SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                              | SYSTEM_UI_FLAG_LAYOUT_STABLE
-                              | SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                              | SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
-                  }
-
-                  private void wake() {
-                      visible = true;
-                      removeCallbacks(fade);
-                      postDelayed(fade, 2500);
-                      invalidate();
-                  }
-
-                  @Override
-                  protected void onAttachedToWindow() {
-                      super.onAttachedToWindow();
-                      requestFocus();
-                  }
-
-                  @Override
-                  protected void onDetachedFromWindow() {
-                      removeCallbacks(fade);
-                      super.onDetachedFromWindow();
-                  }
-
-                  // Focus arrives when the shade closes and the lock really takes over.
-                  @Override
-                  public void onWindowFocusChanged(boolean has) {
-                      super.onWindowFocusChanged(has);
-                      if (has) {
-                          hideBars();
-                          wake();
-                      }
-                  }
-
-                  @Override
-                  protected void onLayout(boolean changed, int l, int t, int r, int b) {
-                      super.onLayout(changed, l, t, r, b);
-                      if (Build.VERSION.SDK_INT >= 29) {
-                          setSystemGestureExclusionRects(
-                                  Collections.singletonList(new Rect(0, 0, r - l, b - t)));
-                      }
-                  }
-
-                  @Override
-                  public boolean dispatchKeyEvent(KeyEvent e) {
-                      // Volume keys are not handled here, so they keep changing the volume.
-                      if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) return true;
-                      return super.dispatchKeyEvent(e);
-                  }
-
-                  @Override
-                  public boolean onTouchEvent(MotionEvent e) {
-                      switch (e.getActionMasked()) {
-                          case MotionEvent.ACTION_DOWN:
-                              wake();
-                              startY = e.getY();
-                              fromTop = startY < 56 * dp;
-                              break;
-                          case MotionEvent.ACTION_MOVE:
-                              if (fromTop && e.getY() - startY > 48 * dp) {
-                                  fromTop = false;
-                                  openShade();
-                              }
-                              break;
-                          default:
-                              break;
-                      }
-                      return true;
-                  }
-
-                  @Override
-                  protected void onDraw(Canvas c) {
-                      if (!visible) return;
-                      float x = getWidth() / 2f;
-                      float y = getHeight() * 0.8f;
-                      String text = "Відкрий шторку і натисни HOLD";
-                      paint.setTextAlign(Paint.Align.CENTER);
-                      paint.setTextSize(16 * dp);
-                      float half = paint.measureText(text) / 2 + 20 * dp;
-                      paint.setColor(0xDD20242A);
-                      c.drawRoundRect(x - half, y - 34 * dp, x + half, y + 34 * dp,
-                              20 * dp, 20 * dp, paint);
-                      paint.setColor(0xFFFF7A1A);
-                      c.drawText("Екран заблоковано", x, y - 6 * dp, paint);
-                      paint.setColor(0xFFFFFFFF);
-                      c.drawText(text, x, y + 18 * dp, paint);
-                  }
+                  tile.updateTile();
               }
           }
           EOF
+          python3 - <<'PY'
+          def read(path):
+              return open(path, encoding='utf-8').read()
+
+          def edit(path, pairs, text=None):
+              text = text or read(path)
+              for old, new in pairs:
+                  assert text.count(old) == 1, (path, old, text.count(old))
+                  text = text.replace(old, new)
+              open(path, 'w', encoding='utf-8').write(text)
+
+          # Five positions of the slider.
+          icon = read('res/drawable/tile.xml')
+          assert icon.count('M16,8a4') == 1 or icon.count('zM16,8a4') == 1
+          for i in range(5):
+              open('res/drawable/tile%d.xml' % i, 'w', encoding='utf-8').write(
+                  icon.replace('M16,8a4', 'M%d,8a4' % (8 + 2 * i)))
+
+          edit('AndroidManifest.xml', [
+              ('android:versionCode="1" android:versionName="1.0"',
+               'android:versionCode="2" android:versionName="1.1"'),
+              ('android:icon="@drawable/tile"', 'android:icon="@drawable/tile0"'),
+          ])
+
+          path = 'src/ua/hold/shade/MainActivity.java'
+          text = read(path)
+          head = text[:text.index('    @Override\n    protected void onResume()')]
+          edit(path, [
+              ('import android.widget.Button;\n',
+               'import android.widget.Button;\nimport android.widget.ImageView;\n'),
+              ('    private TextView info;\n',
+               '    private TextView info;\n    private TextView status;\n    private ImageView slider;\n'),
+              ('        box.addView(info);\n',
+               '''        slider = new ImageView(this);
+                  slider.setAdjustViewBounds(true);
+                  box.addView(slider, new LinearLayout.LayoutParams(p * 5, p * 5));
+                  status = new TextView(this);
+                  status.setTextSize(24);
+                  status.setGravity(Gravity.CENTER);
+                  status.setPadding(0, 0, 0, p);
+                  box.addView(status);
+                  box.addView(info);
+          '''),
+          ], head + read('main.txt'))
+
+          path = 'src/ua/hold/shade/HoldTile.java'
+          text = read(path)
+          text = text[:text.index('    private void draw(boolean locked)')] + read('tile.txt')
+          edit(path, [
+              ('''    // Tells the system to redraw the tile after the lock state has changed.
+              static void update(Context c) {
+                  requestListeningState(c, new ComponentName(c, HoldTile.class));
+              }
+
+          ''', ''),
+              ('import android.os.Build;\n',
+               'import android.os.Build;\nimport android.os.Handler;\nimport android.os.Looper;\n'),
+              ('createWithResource(c, R.drawable.tile)', 'createWithResource(c, R.drawable.tile0)'),
+              ('        super.onStartListening();\n',
+               '        super.onStartListening();\n        current = this;\n        remember(true);\n'),
+          ], text)
+          PY
 
       - name: Build APK
         run: |
@@ -529,4 +258,4 @@ jobs:
       - name: Publish APK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${{ github.run_number }}" HOLD-Shade.apk --repo "$GITHUB_REPOSITORY" --title "HOLD Shade ${{ github.run_number }}" --notes "HOLD-Shade.apk"
+        run: gh release create "v${{ github.run_number }}" HOLD-Shade.apk --repo "$GITHUB_REPOSITORY" --title "HOLD 1.1 (${{ github.run_number }})" --notes "HOLD-Shade.apk"
